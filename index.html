@@ -480,7 +480,7 @@ function audioPanel(){
   +'<div class="arow"><div class="alab" id="lReg">Giọng đọc</div><div class="seg" id="segReg" role="group" aria-labelledby="lReg">'+REGIONS.map(([k,l])=>'<button type="button" data-k="'+k+'" aria-pressed="'+(AS.region===k)+'">'+l+'</button>').join('')+'</div></div>'
   +'<div class="arow"><label class="alab" for="vol">Âm lượng</label><div class="volrow"><span class="vic" id="vic">'+SPK+'</span><input type="range" id="vol" min="0" max="100" step="5" value="'+AS.vol+'" aria-valuetext="'+AS.vol+'%"><output id="volOut" for="vol">'+AS.vol+'%</output></div></div>'
   +'<div class="arow"><div class="alab" id="lRate">Tốc độ đọc</div><div class="seg seg4" id="segRate" role="group" aria-labelledby="lRate">'+RATES.map(([v,l])=>'<button type="button" data-v="'+v+'" aria-pressed="'+(AS.rate===v)+'">'+l+'</button>').join('')+'</div></div>'
-  +'<p class="anote" id="anote">'+'Giọng đọc do AI tạo theo vùng miền bạn chọn, phát theo đúng âm lượng và tốc độ bạn chỉnh.'+'</p>'
+  +'<p class="anote" id="anote">'+'Giọng đọc tiếng Việt, phát theo đúng âm lượng và tốc độ bạn chỉnh.'+'</p>'
   +'</div>';
 }
 function bindPanel(){
@@ -548,12 +548,12 @@ const gemCache=new Map();
 const SILENT='data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
 async function speakGem(text,el){
  gemCtl=new AbortController();mode='gem';gemRegion=AS.region;
- setBtn(true,'Đang tạo giọng đọc '+REGIONS.find(x=>x[0]===AS.region)[1].replace('Giọng ','')+'...');
+ setBtn(true,'Đang tạo giọng đọc...');
  $('speak').querySelector('span').textContent='Đang tạo giọng đọc... (bấm để dừng)';
  const ck=AS.region+'|'+text;
  let url=gemCache.get(ck);
  if(!url){
-  const tm=setTimeout(()=>gemCtl.abort(),60000);
+  const tm=setTimeout(()=>gemCtl.abort(),15000);
   try{
    const r=await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,region:AS.region}),signal:gemCtl.signal});
    if(!r.ok)throw new Error('tts '+r.status);
@@ -567,7 +567,7 @@ async function speakGem(text,el){
  audioEl.onended=()=>{if(mode==='gem'&&el.src===url)stopSpeak()};
  await audioEl.play();
  audioEl.playbackRate=AS.rate;
- setBtn(true,'Đang đọc bằng '+REGIONS.find(x=>x[0]===AS.region)[1].toLowerCase()+' do AI tạo.');
+ setBtn(true,'Đang đọc bằng giọng tiếng Việt.');
 }
 async function toggleSpeak(){
  if(speaking){stopSpeak();return}
@@ -576,7 +576,7 @@ async function toggleSpeak(){
  const el=new Audio();try{el.src=SILENT;el.play().catch(()=>{})}catch(e){}
  if(location.protocol.startsWith('http')){
   try{await speakGem(text,el);return}
-  catch(e){if(gemCtl&&gemCtl.signal.aborted&&mode!=='gem')return;stopSpeak();$('anote').textContent='Chưa tạo được giọng AI lúc này, đang đọc bằng giọng có sẵn của máy.'}
+  catch(e){if(gemCtl&&gemCtl.signal.aborted&&mode!=='gem')return;stopSpeak();$('anote').textContent='Chưa tải được giọng đọc lúc này, đang thử giọng tiếng Việt có sẵn của máy.'}
  }
  if(FPT_API_KEY){
   try{await speakFPT(text);return}
@@ -584,8 +584,10 @@ async function toggleSpeak(){
  }
  if(SS&&!viVoice)pickVoice();
  if(SS&&viVoice){speakWeb(text);return}
- if(SS){$('tip').hidden=false;speakWeb(text);return}
- $('anote').textContent='Máy này chưa hỗ trợ đọc to. Bạn nhờ người thân đọc giúp nhé.';
+ /* Không có giọng Việt: không đọc bằng giọng tiếng Anh, chỉ nhắc người dùng */
+ $('tip').hidden=false;setBtn(false);
+ $('anote').textContent='Chưa đọc được lúc này vì mạng chậm hoặc máy chưa có giọng tiếng Việt. Bấm thử lại sau ít giây, hoặc nhờ người thân đọc giúp.';
+ return;
 }
 
 const root=document.documentElement;
