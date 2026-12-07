@@ -439,7 +439,7 @@ let AS={region:'bac',vol:100,rate:1};
 try{const o=JSON.parse(localStorage.getItem('kd-audio')||'{}');if(FPT_VOICE[o.region])AS.region=o.region;if(o.vol>=0&&o.vol<=100)AS.vol=o.vol;if(RATES.some(x=>x[0]===o.rate))AS.rate=o.rate}catch(e){}
 const saveAS=()=>{try{localStorage.setItem('kd-audio',JSON.stringify(AS))}catch(e){}};
 const SS=window.speechSynthesis;
-let viVoice=null,speaking=false,keep=null,audioEl=null,fptCtl=null,queue=[],qi=0,mode='';
+let viVoice=null,speaking=false,keep=null,audioEl=null,fptCtl=null,gemCtl=null,gemRegion='',queue=[],qi=0,mode='';
 
 /* Best Vietnamese voice first: Google Tiếng Việt, Microsoft HoaiMy, other Microsoft, then any vi-VN (e.g. iPhone Linh) */
 function voiceRank(v){const n=norm(v.name||'');let r=0;
@@ -447,7 +447,7 @@ function voiceRank(v){const n=norm(v.name||'');let r=0;
  if(/hoaimy/.test(n))r+=90;if(/microsoft/.test(n))r+=60;if(/namminh/.test(n))r+=55;
  if(/natural|online|enhanced|premium/.test(n))r+=20;if(/^vi[-_]?vn$/i.test(v.lang))r+=10;if(v.localService===false)r+=5;return r}
 function pickVoice(){try{const vs=(SS?SS.getVoices():[]).filter(v=>/^vi/i.test(v.lang||'')||/tieng viet|vietnam/.test(norm(v.name||'')));
- vs.sort((a,b)=>voiceRank(b)-voiceRank(a));viVoice=vs[0]||null;const tip=$('tip');if(tip)tip.hidden=!!viVoice||!!FPT_API_KEY}catch(e){}}
+ vs.sort((a,b)=>voiceRank(b)-voiceRank(a));viVoice=vs[0]||null;}catch(e){}}
 if(SS){pickVoice();try{SS.addEventListener('voiceschanged',pickVoice)}catch(e){}}
 
 const dot=x=>{x=String(x||'').trim().replace(/[\s:;,–-]+$/,'');return x&&!/[.!?]$/.test(x)?x+'.':x};
@@ -476,11 +476,11 @@ function chunks(t){return t.replace(/\s+/g,' ').replace(/\s*:\s*/g,', ').replace
 function audioPanel(){
  return '<div class="audio" role="group" aria-label="Nghe đọc cảnh báo">'
   +'<button class="speak" id="speak" type="button" aria-pressed="false">'+SPK+'<span>Nghe đọc cảnh báo</span></button>'
-  +'<p class="tip" id="tip"'+(viVoice||FPT_API_KEY?' hidden':'')+'>Mẹo: Mở bằng trình duyệt Chrome hoặc điện thoại để nghe giọng tiếng Việt rõ nhất</p>'
+  +'<p class="tip" id="tip" hidden>Mẹo: Mở bằng trình duyệt Chrome hoặc điện thoại để nghe giọng tiếng Việt rõ nhất</p>'
   +'<div class="arow"><div class="alab" id="lReg">Giọng đọc</div><div class="seg" id="segReg" role="group" aria-labelledby="lReg">'+REGIONS.map(([k,l])=>'<button type="button" data-k="'+k+'" aria-pressed="'+(AS.region===k)+'">'+l+'</button>').join('')+'</div></div>'
   +'<div class="arow"><label class="alab" for="vol">Âm lượng</label><div class="volrow"><span class="vic" id="vic">'+SPK+'</span><input type="range" id="vol" min="0" max="100" step="5" value="'+AS.vol+'" aria-valuetext="'+AS.vol+'%"><output id="volOut" for="vol">'+AS.vol+'%</output></div></div>'
   +'<div class="arow"><div class="alab" id="lRate">Tốc độ đọc</div><div class="seg seg4" id="segRate" role="group" aria-labelledby="lRate">'+RATES.map(([v,l])=>'<button type="button" data-v="'+v+'" aria-pressed="'+(AS.rate===v)+'">'+l+'</button>').join('')+'</div></div>'
-  +'<p class="anote" id="anote">'+(FPT_API_KEY?'Đang dùng giọng FPT.AI theo vùng miền bạn chọn.':'Giọng vùng miền riêng cần kết nối FPT.AI. Hiện máy đọc bằng giọng tiếng Việt có sẵn, theo đúng âm lượng và tốc độ bạn chỉnh.')+'</p>'
+  +'<p class="anote" id="anote">'+'Giọng đọc do AI tạo theo vùng miền bạn chọn, phát theo đúng âm lượng và tốc độ bạn chỉnh.'+'</p>'
   +'</div>';
 }
 function bindPanel(){
@@ -503,11 +503,12 @@ function stopSpeak(){
  mode='';clearInterval(keep);
  try{SS&&SS.cancel()}catch(e){}
  try{fptCtl&&fptCtl.abort()}catch(e){}
- if(audioEl){audioEl.pause();URL.revokeObjectURL(audioEl.src);audioEl=null}
+ try{gemCtl&&gemCtl.abort()}catch(e){}
+ if(audioEl){audioEl.onended=null;audioEl.pause();audioEl=null}
  setBtn(false);
 }
 /* A change while reading: browser voice picks up again from the current sentence with the new settings */
-function restart(){if(!speaking)return;if(mode==='web'){SS.cancel();speakWebFrom(qi)}else if(mode==='fpt'){const t=speechText();stopSpeak();speakFPT(t).catch(()=>{})}}
+function restart(){if(!speaking)return;if(mode==='gem'){if(gemRegion!==AS.region){stopSpeak();toggleSpeak()}else if(audioEl)audioEl.playbackRate=AS.rate;return}if(mode==='web'){SS.cancel();speakWebFrom(qi)}else if(mode==='fpt'){const t=speechText();stopSpeak();speakFPT(t).catch(()=>{})}}
 function speakWebFrom(start){
  mode='web';qi=start;SS.cancel();
  setBtn(true);
@@ -542,16 +543,48 @@ async function speakFPT(text){
  await audioEl.play();
  $('anote').textContent='Đang dùng giọng FPT.AI theo vùng miền bạn chọn.';
 }
+/* Giọng đọc Gemini qua máy chủ: /api/tts trả về file WAV, phát bằng <audio> với âm lượng và tốc độ đã chọn */
+const gemCache=new Map();
+const SILENT='data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+async function speakGem(text,el){
+ gemCtl=new AbortController();mode='gem';gemRegion=AS.region;
+ setBtn(true,'Đang tạo giọng đọc '+REGIONS.find(x=>x[0]===AS.region)[1].replace('Giọng ','')+'...');
+ $('speak').querySelector('span').textContent='Đang tạo giọng đọc... (bấm để dừng)';
+ const ck=AS.region+'|'+text;
+ let url=gemCache.get(ck);
+ if(!url){
+  const tm=setTimeout(()=>gemCtl.abort(),60000);
+  try{
+   const r=await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,region:AS.region}),signal:gemCtl.signal});
+   if(!r.ok)throw new Error('tts '+r.status);
+   const b=await r.blob();if(b.size<1000)throw new Error('tts empty');
+   url=URL.createObjectURL(b);gemCache.set(ck,url);
+  }finally{clearTimeout(tm)}
+ }
+ if(mode!=='gem')return;
+ audioEl=el;audioEl.src=url;audioEl.volume=AS.vol/100;
+ audioEl.playbackRate=AS.rate;try{audioEl.preservesPitch=true;audioEl.webkitPreservesPitch=true}catch(e){}
+ audioEl.onended=()=>{if(mode==='gem'&&el.src===url)stopSpeak()};
+ await audioEl.play();
+ audioEl.playbackRate=AS.rate;
+ setBtn(true,'Đang đọc bằng '+REGIONS.find(x=>x[0]===AS.region)[1].toLowerCase()+' do AI tạo.');
+}
 async function toggleSpeak(){
  if(speaking){stopSpeak();return}
  const text=speechText();
+ /* Mở khóa âm thanh ngay lúc bấm (iPhone chặn phát nếu chờ lâu sau cú bấm) */
+ const el=new Audio();try{el.src=SILENT;el.play().catch(()=>{})}catch(e){}
+ if(location.protocol.startsWith('http')){
+  try{await speakGem(text,el);return}
+  catch(e){if(gemCtl&&gemCtl.signal.aborted&&mode!=='gem')return;stopSpeak();$('anote').textContent='Chưa tạo được giọng AI lúc này, đang đọc bằng giọng có sẵn của máy.'}
+ }
  if(FPT_API_KEY){
   try{await speakFPT(text);return}
   catch(e){stopSpeak();$('anote').textContent='Chưa kết nối được FPT.AI, đang đọc bằng giọng của máy.'}
  }
  if(SS&&!viVoice)pickVoice();
  if(SS&&viVoice){speakWeb(text);return}
- if(SS){speakWeb(text);return}
+ if(SS){$('tip').hidden=false;speakWeb(text);return}
  $('anote').textContent='Máy này chưa hỗ trợ đọc to. Bạn nhờ người thân đọc giúp nhé.';
 }
 
