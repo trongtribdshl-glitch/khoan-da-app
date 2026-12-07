@@ -1,30 +1,85 @@
-// api/tts.js — Vercel Serverless Function: đọc cảnh báo bằng giọng tiếng Việt của Gemini
-// Nhận { text, region: "bac"|"trung"|"nam" } và trả về file âm thanh WAV để thẻ <audio> phát trực tiếp.
-// Dùng chung biến môi trường GEMINI_API_KEY. Tùy chọn: GEMINI_TTS_MODEL, GEMINI_VOICE_BAC, GEMINI_VOICE_TRUNG, GEMINI_VOICE_NAM.
+// api/tts.js — Vercel Serverless Function: đọc cảnh báo bằng giọng tiếng Việt của Google Dịch (miễn phí, không cần key)
+// Nhận { text, region } (giữ nguyên như trước để không phải sửa index.html) và trả về một file audio/mpeg.
+// Lưu ý: đây là đường dẫn đọc của Google Dịch, không phải API chính thức, nên Google có thể đổi hoặc giới hạn bất cứ lúc nào.
+// Google Dịch chỉ có một giọng tiếng Việt, nên "region" được nhận nhưng không đổi giọng.
 
-const MODELS = [process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts']
-  .filter((m, i, a) => a.indexOf(m) === i);
-const MAX_TEXT = 1800; // ký tự: đủ cho một thẻ cảnh báo, giữ thời gian tạo giọng ngắn
-
-// Giọng dựng sẵn của Gemini, chọn theo tính cách giọng (có thể đổi bằng biến môi trường)
-const REGIONS = {
-  bac: {
-    voice: process.env.GEMINI_VOICE_BAC || 'Kore',
-    style: 'giọng nữ miền Bắc (Hà Nội) chuẩn, truyền cảm, rõ ràng, phát âm tròn vành rõ chữ'
-  },
-  trung: {
-    voice: process.env.GEMINI_VOICE_TRUNG || 'Sulafat',
-    style: 'giọng nữ miền Trung (Huế, Đà Nẵng), ấm áp, chân thành, chậm rãi vừa phải'
-  },
-  nam: {
-    voice: process.env.GEMINI_VOICE_NAM || 'Vindemiatrix',
-    style: 'giọng nữ miền Nam (Sài Gòn), nhẹ nhàng, dễ nghe, thân thiện'
-  }
+const TTS = 'https://translate.google.com/translate_tts';
+const MAX_TEXT = 3000;     // tổng số ký tự nhận
+const MAX_PART = 180;      // mỗi đoạn gửi Google dưới 180 ký tự
+const PARALLEL = 6;        // tải cùng lúc bao nhiêu đoạn
+const TIMEOUT = 4000;      // mỗi lần tải tối đa 4 giây
+const RETRIES = 2;         // thử lại mỗi đoạn tối đa 2 lần
+const HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+  'Referer': 'https://translate.google.com/',
+  'Accept': 'audio/mpeg,audio/*;q=0.9,*/*;q=0.5'
 };
 
-// Bộ nhớ tạm trong lúc máy chủ còn chạy: cùng nội dung + vùng miền thì không tạo lại
+// Bộ nhớ tạm trong lúc máy chủ còn chạy: cùng nội dung thì trả ngay
 const cache = new Map();
-const CACHE_MAX = 30;
+const CACHE_MAX = 40;
+
+// 1. Cắt thành từng câu ngắn: theo dấu câu, rồi dấu phẩy, rồi theo từ
+function split(text) {
+  const out = [];
+  const push = s => { s = s.trim(); if (s && /[\p{L}\p{N}]/u.test(s)) out.push(s); };
+  for (const sentence of text.split(/(?<=[.!?…;:])\s+/)) {
+    if (sentence.length <= MAX_PART) { push(sentence); continue; }
+    let cur = '';
+    for (const piece of sentence.split(/(?<=,)\s+/)) {
+      if (piece.length > MAX_PART) {
+        for (const w of piece.split(/\s+/)) {
+          if ((cur + ' ' + w).trim().length > MAX_PART) { push(cur); cur = w.slice(0, MAX_PART); } else cur = (cur + ' ' + w).trim();
+        }
+      } else if ((cur + ' ' + piece).trim().length > MAX_PART) { push(cur); cur = piece; }
+      else cur = (cur + ' ' + piece).trim();
+    }
+    push(cur);
+  }
+  return out;
+}
+
+// 2. Tải MP3 của một đoạn, có hẹn giờ và thử lại
+async function fetchPart(q, idx, total) {
+  const url = TTS + '?ie=UTF-8&client=tw-ob&tl=vi&ttsspeed=1&total=' + total + '&idx=' + idx +
+    '&textlen=' + q.length + '&q=' + encodeURIComponent(q);
+  for (let attempt = 0; attempt <= RETRIES; attempt++) {
+    const ctl = new AbortController();
+    const tm = setTimeout(() => ctl.abort(), TIMEOUT);
+    try {
+      const r = await fetch(url, { headers: HEADERS, signal: ctl.signal });
+      if (r.ok) {
+        const b = Buffer.from(await r.arrayBuffer());
+        if (b.length > 200) return b;
+      }
+      if (r.status === 400 || r.status === 404) break; // đoạn hỏng, thử lại cũng vô ích
+    } catch (e) { /* hết giờ hoặc lỗi mạng: thử lại */ } finally { clearTimeout(tm); }
+    await new Promise(ok => setTimeout(ok, 150 * (attempt + 1)));
+  }
+  return null;
+}
+
+// Bỏ thẻ ID3 ở đầu các đoạn sau để ghép MP3 liền mạch
+function stripId3(b) {
+  if (b.length > 10 && b.toString('latin1', 0, 3) === 'ID3') {
+    const size = ((b[6] & 0x7f) << 21) | ((b[7] & 0x7f) << 14) | ((b[8] & 0x7f) << 7) | (b[9] & 0x7f);
+    return b.subarray(10 + size);
+  }
+  return b;
+}
+
+// 3. Tải song song tất cả đoạn rồi ghép theo đúng thứ tự
+async function speak(text) {
+  const parts = split(text);
+  const bufs = new Array(parts.length).fill(null);
+  let next = 0;
+  async function worker() {
+    while (next < parts.length) { const i = next++; bufs[i] = await fetchPart(parts[i], i, parts.length); }
+  }
+  await Promise.all(Array.from({ length: Math.min(PARALLEL, parts.length) }, worker));
+  const ok = bufs.filter(Boolean);
+  return { audio: ok.length ? Buffer.concat(ok.map((b, i) => (i ? stripId3(b) : b))) : null, got: ok.length, total: parts.length };
+}
 
 function readBody(req) {
   if (req.body && typeof req.body === 'object') return Promise.resolve(req.body);
@@ -37,102 +92,39 @@ function readBody(req) {
   });
 }
 
-// Gemini trả về PCM 16-bit mono (thường 24000 Hz): thêm phần đầu WAV để trình duyệt phát được
-function pcmToWav(pcm, rate, channels) {
-  const h = Buffer.alloc(44);
-  const byteRate = rate * channels * 2;
-  h.write('RIFF', 0); h.writeUInt32LE(36 + pcm.length, 4); h.write('WAVE', 8);
-  h.write('fmt ', 12); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(channels, 22);
-  h.writeUInt32LE(rate, 24); h.writeUInt32LE(byteRate, 28); h.writeUInt16LE(channels * 2, 32); h.writeUInt16LE(16, 34);
-  h.write('data', 36); h.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([h, pcm]);
-}
-
-// Chỉ nhận yêu cầu từ chính trang web này, tránh người ngoài dùng hết lượt gọi của bạn
+// Chỉ nhận yêu cầu từ chính trang web này
 function sameSite(req) {
   const host = req.headers && (req.headers['x-forwarded-host'] || req.headers.host);
   const from = req.headers && (req.headers.origin || req.headers.referer);
-  if (!from || !host) return true; // một số trình duyệt không gửi Origin cho cùng trang
+  if (!from || !host) return true;
   try { return new URL(from).host === host; } catch (e) { return false; }
-}
-
-async function callTTS(key, model, prompt, voice) {
-  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseModalities: ['AUDIO'],
-        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } }
-      }
-    })
-  });
-  const j = await r.json().catch(() => ({}));
-  return { ok: r.ok, status: r.status, j };
 }
 
 async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
-    return res.status(405).json({ error: 'Chỉ nhận yêu cầu POST.' });
-  }
+  if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return res.status(405).json({ error: 'Chỉ nhận yêu cầu POST.' }); }
   if (!sameSite(req)) return res.status(403).json({ error: 'Không được phép.' });
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) return res.status(500).json({ error: 'Máy chủ chưa có GEMINI_API_KEY.' });
 
   const body = await readBody(req);
-  const region = REGIONS[body.region] ? body.region : 'bac';
   const text = (typeof body.text === 'string' ? body.text : '').replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT);
   if (text.length < 2) return res.status(400).json({ error: 'Chưa có nội dung để đọc.' });
 
-  const ck = region + '|' + text;
-  if (cache.has(ck)) {
-    res.setHeader('Content-Type', 'audio/wav');
-    res.setHeader('X-Voice', REGIONS[region].voice);
-    return res.status(200).send(cache.get(ck));
+  let audio = cache.get(text);
+  if (!audio) {
+    const r = await speak(text);
+    // Mọi đoạn đều lỗi: báo lỗi rõ ràng (không trả âm thanh rỗng) để trang xử lý
+    if (!r.audio) return res.status(502).json({ error: 'Chưa tải được giọng đọc tiếng Việt.' });
+    audio = r.audio;
+    res.setHeader('X-Parts', r.got + '/' + r.total);
+    if (r.got === r.total) {
+      if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
+      cache.set(text, audio);
+    }
   }
-
-  const R = REGIONS[region];
-  const prompt = 'Hãy đọc to đoạn cảnh báo chống lừa đảo dưới đây bằng tiếng Việt, ' + R.style +
-    '. Người nghe là người lớn tuổi nên đọc rõ từng chữ, tốc độ vừa phải, ngắt nghỉ rõ ràng ở mỗi dấu chấm và dấu phẩy, ' +
-    'giọng bình tĩnh nhưng nghiêm túc ở những câu cảnh báo. Chỉ đọc đúng nội dung, không thêm lời nào khác:\n\n' + text;
-
-  try {
-    let out = null;
-    for (const model of MODELS) {
-      out = await callTTS(key, model, prompt, R.voice);
-      if (out.ok || (out.status !== 404 && out.status !== 400)) break; // model không có thì thử model kế tiếp
-    }
-    if (!out.ok) {
-      console.error('Gemini TTS error', out.status, out.j && out.j.error && out.j.error.message);
-      return res.status(502).json({ error: out.status === 429 ? 'Hết lượt tạo giọng đọc, thử lại sau ít phút.' : 'Chưa tạo được giọng đọc.' });
-    }
-    const parts = (out.j.candidates && out.j.candidates[0] && out.j.candidates[0].content && out.j.candidates[0].content.parts) || [];
-    const audio = parts.find(p => p.inlineData && p.inlineData.data);
-    if (!audio) return res.status(502).json({ error: 'Gemini không trả về âm thanh.' });
-
-    const mime = String(audio.inlineData.mimeType || '');
-    const raw = Buffer.from(audio.inlineData.data, 'base64');
-    let wav;
-    if (/wav/i.test(mime) || raw.slice(0, 4).toString() === 'RIFF') wav = raw;
-    else {
-      const rate = parseInt((mime.match(/rate=(\d+)/) || [])[1], 10) || 24000;
-      const ch = parseInt((mime.match(/channels=(\d+)/) || [])[1], 10) || 1;
-      wav = pcmToWav(raw, rate, ch);
-    }
-    if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
-    cache.set(ck, wav);
-
-    res.setHeader('Content-Type', 'audio/wav');
-    res.setHeader('X-Voice', R.voice);
-    return res.status(200).send(wav);
-  } catch (e) {
-    console.error('tts failed', e);
-    return res.status(502).json({ error: 'Không kết nối được máy tạo giọng đọc.' });
-  }
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Content-Length', String(audio.length));
+  return res.status(200).send(audio);
 }
 
 module.exports = handler;
-module.exports.config = { maxDuration: 60 };
+module.exports.config = { maxDuration: 20 };
